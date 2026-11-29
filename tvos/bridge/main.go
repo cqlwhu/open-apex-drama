@@ -171,6 +171,19 @@ func request(file, operation, id, cursor string) (any, error) {
 		return page{p.Items, next(p.HasMore, p.Cursor)}, nil
 	case "episodes":
 		p, err := c.ListEpisodes(ctx, id, sdk.EpisodeOptions{Cursor: cursor, PageSize: 100})
+		if cursor == "" && errors.Is(err, sdk.ErrAnonymousLimited) {
+			// The batch detail endpoint can include episodes missing from single-series detail.
+			details, batchErr := c.GetSeriesBatch(ctx, []string{id})
+			if batchErr != nil && !errors.Is(batchErr, sdk.ErrAnonymousLimited) {
+				return nil, batchErr
+			}
+			for _, detail := range details {
+				if detail.Series != nil && detail.Series.ID == id && len(detail.Episodes) > 0 {
+					return page{detail.Episodes, ""}, nil
+				}
+			}
+			return nil, errors.New("暂未获取到本剧的分集，可稍后重试")
+		}
 		if err != nil {
 			return nil, err
 		}
