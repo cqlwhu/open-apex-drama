@@ -13,6 +13,45 @@ private struct TimelineButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
+// Use the display clock between mpv samples. Bound extrapolation if progress stops.
+private struct CommentClock {
+    var stream: UUID?
+    private var anchor = 0.0
+    private var timestamp = 0.0
+    private var lastSample = 0.0
+    private var lastAdvance = 0.0
+    private(set) var speed = 0.0
+
+    func position(at now: Double) -> Double {
+        anchor + speed * max(0, min(now, lastAdvance + 0.4) - timestamp)
+    }
+
+    mutating func sample(_ seconds: Double, stream: UUID, now: Double, playbackSpeed: Double) {
+        let predicted = position(at: now)
+        let drift = seconds - predicted
+        let reset = self.stream != stream || seconds < lastSample - 0.1 || abs(drift) > 1.0
+        if reset || seconds != lastSample { lastAdvance = now }
+        let stalled = now - lastAdvance >= 0.4
+        anchor = reset ? seconds : predicted
+        timestamp = now
+        // Spread small phase corrections over subsequent frames without a position jump.
+        speed = playbackSpeed == 0 || stalled ? 0 :
+            playbackSpeed * (1 + max(-0.1, min(0.1, drift * 0.25)))
+        self.stream = stream
+        lastSample = seconds
+    }
+}
+
+// Translate the already laid-out label. Its own width sets the entrance and exit points.
+private struct CommentTranslation: GeometryEffect {
+    let viewportWidth: CGFloat
+    let fraction: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: (viewportWidth + size.width) * (0.5 - fraction), y: 0))
+    }
+}
+
 struct EpisodePlayer: View {
     @ScaledMetric(relativeTo: .body) private var controlSize: CGFloat = 28
     @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 26
@@ -42,6 +81,7 @@ struct EpisodePlayer: View {
     @State private var stopped = false
     @State private var sleep = 0
     @State private var deadline: Date?
+    @State private var commentClock = CommentClock()
     @State private var comments: [Comment] = []
     @AppStorage("tvRate") private var rate = 1.0
     @AppStorage("tvHeight") private var height = 0
@@ -68,10 +108,13 @@ struct EpisodePlayer: View {
                 let token = streamID
                 ZStack {
                     MPVPlayer(url: candidate.url, key: candidate.key, position: startPosition, speed: rate,
-                              paused: paused, onProgress: { seconds, length in
+                              paused: paused, onProgress: { seconds, length, playbackSpeed in
                         guard token == streamID else { return }
                         ready = true
                         position = max(0, seconds)
+                        if danmaku {
+                            commentClock.sample(position, stream: token, now: CACurrentMediaTime(), playbackSpeed: playbackSpeed)
+                        }
                         duration = max(0, length)
                         if Date().timeIntervalSince(lastSave) >= 5 { save() }
                     }, onEnd: {
@@ -139,7 +182,9 @@ struct EpisodePlayer: View {
                 repeat {
                     visited.insert(cursor)
                     let page = try await Catalog.load(Page<Comment>.self, "comments", id: id, cursor: cursor)
+                    try Task.checkCancellation()
                     comments += page.items ?? []
+                    comments.sort { ($0.offsetMs, $0.id) < ($1.offsetMs, $1.id) }
                     cursor = page.next
                 } while !cursor.isEmpty && !visited.contains(cursor)
             } catch { /* Comments are optional. */ }
@@ -155,19 +200,42 @@ struct EpisodePlayer: View {
     }
 
     private var overlay: some View {
-        GeometryReader { geo in
-            let active = comments.filter { cue in
-                let age = position - Double(cue.offsetMs) / 1000
-                return age >= 0 && age < displaySeconds
-            }.suffix(4)
-            ForEach(Array(active.enumerated()), id: \.element.id) { index, cue in
-                let fraction = (position - Double(cue.offsetMs) / 1000) / displaySeconds
-                Text(cue.text).font(.system(size: textSize, weight: .semibold))
-                    .foregroundStyle(.white).shadow(color: .black, radius: 3).lineLimit(1)
-                    .position(x: mode == "滚动" ? geo.size.width * (1 - fraction) : geo.size.width / 2,
-                              y: mode == "底部" ? geo.size.height - CGFloat(index + 1) * (textSize + 6) : CGFloat(index + 1) * (textSize + 6))
+        GeometryReader { geometry in
+            TimelineView(.animation(paused: paused || mode != "滚动" || commentClock.speed == 0 || comments.isEmpty)) { _ in
+                let time = mode == "滚动" ? commentClock.position(at: CACurrentMediaTime()) : position
+                if commentClock.stream == streamID {
+                    ZStack {
+                        ForEach(visibleComments(at: time), id: \.self) { index in
+                            let cue = comments[index]
+                            let age = time - Double(cue.offsetMs) / 1000
+                            let lane = CGFloat(index % 4 + 1) * (textSize + 6)
+                            Text(cue.text)
+                                .font(.system(size: textSize, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .shadow(color: .black, radius: 3)
+                                .modifier(CommentTranslation(viewportWidth: geometry.size.width,
+                                                             fraction: mode == "滚动" ? age / displaySeconds : 0.5))
+                                .position(x: geometry.size.width / 2, y: mode == "底部" ? geometry.size.height - lane : lane)
+                        }
+                    }
+                }
             }
         }
+        .clipped()
+    }
+
+    private func visibleComments(at time: Double) -> Range<Int> {
+        var low = 0, high = comments.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if Double(comments[mid].offsetMs) <= time * 1000 { low = mid + 1 }
+            else { high = mid }
+        }
+        var first = max(0, low - 4)
+        while first < low && time - Double(comments[first].offsetMs) / 1000 >= displaySeconds { first += 1 }
+        return first..<low
     }
 
     private func reveal() {

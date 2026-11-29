@@ -10,7 +10,7 @@ struct MPVPlayer: UIViewControllerRepresentable {
     let position: Double
     let speed: Double
     let paused: Bool
-    let onProgress: (Double, Double) -> Void
+    let onProgress: (Double, Double, Double) -> Void
     let onEnd: () -> Void
     let failed: () -> Void
     let controls: () -> Void
@@ -166,7 +166,7 @@ final class MPVController: UIViewController {
         var position = 0.0, duration = 0.0
         if mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0 {
             mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &duration)
-            if position.isFinite && duration.isFinite { source.onProgress(position, duration) }
+            if position.isFinite && duration.isFinite { source.onProgress(position, duration, paused ? 0 : (accelerating ? 2 : speed)) }
         }
     }
 
